@@ -18,6 +18,7 @@
 
 #include "ns3/adhoc-wifi-mac.h"
 #include "ns3/boolean.h"
+#include "ns3/double.h"
 #include "ns3/inet-socket-address.h"
 #include "ns3/log.h"
 #include "ns3/pointer.h"
@@ -169,7 +170,11 @@ RoutingProtocol::RoutingProtocol()
       m_htimer(Timer::CANCEL_ON_DESTROY),
       m_rreqRateLimitTimer(Timer::CANCEL_ON_DESTROY),
       m_rerrRateLimitTimer(Timer::CANCEL_ON_DESTROY),
-      m_lastBcastTime()
+      m_lastBcastTime(),
+      //Modifikasi Inisialisasi
+      m_malicious(false),
+      m_enableTrust(false),
+      m_trustThreshold(4.0)
 {
     m_nb.SetCallback(MakeCallback(&RoutingProtocol::SendRerrWhenBreaksLinkToNextHop, this));
 }
@@ -327,7 +332,24 @@ RoutingProtocol::GetTypeId()
                           "Access to the underlying UniformRandomVariable",
                           StringValue("ns3::UniformRandomVariable"),
                           MakePointerAccessor(&RoutingProtocol::m_uniformRandomVariable),
-                          MakePointerChecker<UniformRandomVariable>());
+                          MakePointerChecker<UniformRandomVariable>())
+            //MODIFIKASI FP: Menambahkan Atribut Skenario
+            .AddAttribute("IsMalicious",
+                            "Set true to make this node a Blackhole attacker",
+                            BooleanValue (false),
+                            MakeBooleanAccessor (&RoutingProtocol::m_malicious),
+                            MakeBooleanChecker ())
+            .AddAttribute("EnableTrust",
+                            "Set true to enable Trust-Based mitigation",
+                            BooleanValue (false),
+                            MakeBooleanAccessor (&RoutingProtocol::m_enableTrust),
+                            MakeBooleanChecker ())
+            .AddAttribute("TrustThreshold",
+                            "Minimum trust score to accept a route",
+                            DoubleValue (4.0),
+                            MakeDoubleAccessor (&RoutingProtocol::m_trustThreshold),
+                            MakeDoubleChecker<double> ());
+                        
     return tid;
 }
 
@@ -1318,6 +1340,36 @@ RoutingProtocol::RecvRequest(Ptr<Packet> p, Ipv4Address receiver, Ipv4Address sr
     RreqHeader rreqHeader;
     p->RemoveHeader(rreqHeader);
 
+    //MODIFIKASI FP: logika Serangan Blackhole
+    if(m_malicious)
+    {
+        NS_LOG_INFO ("BLACKHOLE: Intercepting RREQ for " << rreqHeader.GetDst());
+
+        //Header RREP Palsu
+        RrepHeader fakeRrep;
+        fakeRrep.SetDst(rreqHeader.GetDst());
+        fakeRrep.SetDstSeqno(rreqHeader.GetDstSeqno() + 100); // Sequence number sangat tinggi (agar dianggap terbaru)
+        fakeRrep.SetOrigin(rreqHeader.GetOrigin());
+        fakeRrep.SetHopCount(1); // Hop count sangat kecil (agar dianggap terdekat)
+        fakeRrep.SetLifeTime(m_myRouteTimeout);
+
+        //Buat di dalam paket
+        Ptr<Packet> packet = Create<Packet> ();
+        SocketIpTtlTag tag;
+        tag.SetTtl (128); // TTL standar
+        packet->AddPacketTag (tag);
+        packet->AddHeader (fakeRrep);
+        packet->AddHeader (TypeHeader (AODVTYPE_RREP));
+
+        //Kirim balik ke pengirim dari RREQ
+        Ptr<Socket> socket = FindSocketWithInterfaceAddress (m_ipv4 -> GetAddress(1,0));
+        if (socket) {
+            socket -> SendTo (packet, 0, InetSocketAddress(src, AODV_PORT));
+        }
+
+        return;
+    }
+
     // A node ignores all RREQs received from any node in its blacklist
     RoutingTableEntry toPrev;
     if (m_routingTable.LookupRoute(src, toPrev))
@@ -1527,6 +1579,7 @@ RoutingProtocol::SendReply(const RreqHeader& rreqHeader, const RoutingTableEntry
      * RREQ packet is equal to that incremented value. Otherwise, the destination does not change
      * its sequence number before generating the  RREP message.
      */
+
     if (!rreqHeader.GetUnknownSeqno() && (rreqHeader.GetDstSeqno() == m_seqNo + 1))
     {
         m_seqNo++;
@@ -1634,8 +1687,41 @@ RoutingProtocol::SendReplyAck(Ipv4Address neighbor)
 void
 RoutingProtocol::RecvReply(Ptr<Packet> p, Ipv4Address receiver, Ipv4Address sender)
 {
+
     NS_LOG_FUNCTION(this << " src " << sender);
+
     RrepHeader rrepHeader;
+    p -> PeekHeader(rrepHeader);
+     //MODIFIKASI FP: MITIGASI TRUST-BASED
+    if (m_enableTrust)
+    {
+        RoutingTableEntry toDst;
+        if (m_routingTable.LookupRoute(rrepHeader.GetDst(), toDst))
+        {
+            int32_t seqDiff = (int32_t)rrepHeader.GetDstSeqno() - (int32_t)toDst.GetSeqNo();
+
+            if (seqDiff > 20)
+            {
+                NS_LOG_INFO("TRUST WARN: Terdeteksi SeqNo Anomali dari " << sender << " (Bedanya: " << seqDiff << ")");
+                UpdateTrustScore(sender, false);
+            }
+            else
+            {
+                UpdateTrustScore(sender, true);
+            }
+        }
+    }
+
+    if (m_enableTrust)
+    {
+        double score = GetTrustScore(sender);
+        if (score < m_trustThreshold)
+        {
+            NS_LOG_INFO ("TRUST BLOCK: Memblokir RREP dari Node Reputasi Buruk " << sender << " (Skor: " << score << ")");
+            return;
+        }
+    }
+
     p->RemoveHeader(rrepHeader);
     Ipv4Address dst = rrepHeader.GetDst();
     NS_LOG_LOGIC("Route destination " << dst << " Route origin " << rrepHeader.GetOrigin());
@@ -2283,6 +2369,36 @@ RoutingProtocol::DoInitialize()
         m_htimer.Schedule(MilliSeconds(startTime));
     }
     Ipv4RoutingProtocol::DoInitialize();
+}
+
+//MODIFIKASI IMPLEMENTASI FUNGSI TRUST
+double
+RoutingProtocol::GetTrustScore(Ipv4Address node)
+{
+    if (m_trustTable.find(node) == m_trustTable.end())
+    {
+        m_trustTable[node] = 10.0;
+    }
+    return m_trustTable[node];
+}
+
+void
+RoutingProtocol::UpdateTrustScore(Ipv4Address node, bool success)
+{
+    if (m_trustTable.find(node) == m_trustTable.end())
+    {
+        m_trustTable[node] = 10.0;
+    }
+
+    if (success)
+    {
+        m_trustTable[node] = std::min(10.0, m_trustTable[node] + 0.5);
+    }
+    else
+    {
+        m_trustTable[node] = m_trustTable[node] - 5.0;
+        NS_LOG_INFO("TRUST UPDATE: Node " << node << " dihukum! Skor sekarang: " << m_trustTable[node]);
+    }
 }
 
 } // namespace aodv

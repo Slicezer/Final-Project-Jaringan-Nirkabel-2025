@@ -492,6 +492,17 @@ class RoutingProtocol : public Ipv4RoutingProtocol
     Ptr<UniformRandomVariable> m_uniformRandomVariable;
     /// Keep track of the last bcast time
     Time m_lastBcastTime;
+
+    //MODIFIKASI FP: Serangan Blackhole
+    bool m_malicious;
+
+    bool m_enableTrust;
+    std::map<Ipv4Address, double> m_trustTable;
+    double m_trustThreshold;
+
+    double GetTrustScore(Ipv4Address node);
+
+    void UpdateTrustScore(Ipv4Address node, bool success);
 };
 
 } // namespace aodv
